@@ -153,6 +153,21 @@ match client.send_message(&msg).await {
 }
 ```
 
+Marketing resources (contacts, segments, broadcasts, templates and the rest) return the same variants, with the API's error `name` and `message` joined as `"name: message"` in the string:
+
+```rust
+match client.get_segment("segment-id").await {
+    Ok(segment) => println!("{}", segment.name),
+    Err(PauboxError::Http { status, body }) => match body.split_once(": ") {
+        Some(("not_found", _)) => eprintln!("no such segment"),
+        Some((name, message)) => eprintln!("HTTP {status} {name}: {message}"),
+        None => eprintln!("HTTP {status}: {body}"),
+    },
+    Err(PauboxError::Auth(msg)) => eprintln!("Auth failed: {msg}"),
+    Err(e) => eprintln!("Error: {e}"),
+}
+```
+
 ## Forms API note
 
 The Forms API endpoints are **public** — no API key is required. They are intended to be called on behalf of form respondents. `FormsClient` can be created independently of `PauboxClient`.
@@ -243,6 +258,51 @@ Set `page` and `items` on `ListWebhookEndpointsParams` to paginate.
 ### Webhook errors
 
 Failures are the same `PauboxError` the rest of the SDK returns, with the service's `{"message": "..."}` promoted onto it rather than a bare status. Subscribing a `target_url` that already has an endpoint is a 422, and an id belonging to another account is a 404 rather than a 403 — so one account cannot probe another's for existence. An id that is not UUID-shaped is rejected as `PauboxError::Validation` before any request is sent.
+
+## Contacts, segments, broadcasts and other marketing resources
+
+The Paubox Email API's marketing resources (contacts, contact properties and imports, segments, topics, events, broadcasts, automations, exports, the audit log, settings, templates and suppressions) are methods on the same `PauboxClient`, with the same API key and base URL as sending email. Their types live in `paubox::marketing`.
+
+```rust
+use paubox::marketing::{CreateContact, CreateBroadcast, ListParams, SendBroadcast};
+use paubox::PauboxClient;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = PauboxClient::from_env()?;
+
+    client
+        .create_contact(&CreateContact {
+            email: "jane@example.com".into(),
+            first_name: Some("Jane".into()),
+            ..Default::default()
+        })
+        .await?;
+
+    let topics = client.list_topics(&ListParams { limit: Some(50), ..Default::default() }).await?;
+    println!("{} topics, more: {}", topics.data.len(), topics.has_more);
+
+    let draft = client
+        .create_broadcast(&CreateBroadcast {
+            segment_id: "your-segment-id".into(),
+            from: "news@yourdomain.com".into(),
+            subject: "What is new this month".into(),
+            template_id: Some("monthly-update".into()),
+            ..Default::default()
+        })
+        .await?;
+    let audience = client.get_broadcast_audience(&draft.id).await?;
+    client
+        .send_broadcast(&draft.id, &SendBroadcast {
+            expected_recipients_count: Some(audience.recipients_count),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+```
+
+Lists return `List<T>` with `has_more` and `data`; page with `limit`, `after` and `before`. Errors map onto `PauboxError::Http` (and `PauboxError::Auth` for 401) with the API's `name` and `message` carried as `"name: message"` — see [Error handling](#error-handling). See [`api.md`](api.md#email-api-marketing-resources--pauboxclient-methods) for every method.
 
 ## API reference
 

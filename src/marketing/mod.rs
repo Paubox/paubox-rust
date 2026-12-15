@@ -102,8 +102,20 @@ pub struct TopicSubscriptionInput {
 
 #[derive(Deserialize)]
 struct ErrorBody {
-    name: String,
-    message: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    errors: Vec<ErrorItem>,
+}
+
+#[derive(Deserialize)]
+struct ErrorItem {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    details: Option<String>,
 }
 
 pub(crate) fn url(client: &PauboxClient, segments: &[&str]) -> Result<Url, PauboxError> {
@@ -176,16 +188,35 @@ pub(crate) async fn send<T: DeserializeOwned>(
 
     let status = status.as_u16();
     let body = resp.text().await.unwrap_or_default();
-    if let Ok(err) = serde_json::from_str::<ErrorBody>(&body) {
-        return Err(PauboxError::Api {
-            status,
-            name: err.name,
-            message: err.message,
-        });
-    }
+    Err(error_for(status, body))
+}
+
+fn error_for(status: u16, body: String) -> PauboxError {
+    let summary = serde_json::from_str::<ErrorBody>(&body)
+        .ok()
+        .and_then(|err| {
+            let (name, message) = match (err.name, err.message) {
+                (None, None) => err
+                    .errors
+                    .into_iter()
+                    .next()
+                    .map(|item| (item.title, item.details))?,
+                pair => pair,
+            };
+            match (name, message) {
+                (Some(name), Some(message)) => Some(format!("{name}: {message}")),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        })
+        .unwrap_or(body);
+
     if status == 401 {
-        Err(PauboxError::Auth(body))
+        PauboxError::Auth(summary)
     } else {
-        Err(PauboxError::Http { status, body })
+        PauboxError::Http {
+            status,
+            body: summary,
+        }
     }
 }

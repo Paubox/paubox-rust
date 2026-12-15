@@ -352,7 +352,7 @@ use paubox::PauboxClient;
 | Free-form shapes | Segment filters, automation `steps`/`connections`, event schemas and payloads, contact property values and template `editor_json` are `serde_json::Value`, matching the JSON in the API reference. |
 | Ids in paths | Contacts take an id or an email address; events an id or a name; templates an id or an alias; suppressions an id or an email address. Ids are percent-encoded into the path; an empty id, `.` or `..` is rejected with `PauboxError::Validation` before any request. |
 | Timestamps | RFC 3339 strings. |
-| Errors | The API's `{"statusCode", "name", "message"}` body becomes `PauboxError::Api { status, name, message }`. Switch on `name` (`not_found`, `conflict`, `validation_error`, `invalid_api_key`, …). See [`PauboxError`](#pauboxerror). |
+| Errors | Marketing resources answer errors with `{"statusCode", "name", "message"}`; templates, template folders and suppressions answer authentication failures (bad key or inactive account) with `{"errors": [{"code", "title", "details"}]}` instead. Both map onto the existing variants: HTTP 401 becomes `PauboxError::Auth(text)`, anything else `PauboxError::Http { status, body: text }`, where `text` is `"name: message"` (or `"title: details"` for the second format). Split on the first `": "` to switch on `name` (`not_found`, `conflict`, `validation_error`, `invalid_api_key`, …). A body in neither shape is passed through unchanged. See [`PauboxError`](#pauboxerror). |
 
 ```rust
 let mut params = ListContactsParams { limit: Some(100), ..Default::default() };
@@ -544,10 +544,10 @@ client.send_event(&SendEvent {
 | `test_broadcast(id, &TestBroadcast)` | `POST /broadcasts/{id}/test` | `TestSendResult` |
 | `send_broadcast(id, &SendBroadcast)` | `POST /broadcasts/{id}/send` | `BroadcastStatusResult` |
 | `cancel_broadcast(id)` | `POST /broadcasts/{id}/cancel` | `BroadcastStatusResult` |
-| `list_broadcast_recipients(id, &ListBroadcastRecipientsParams)` | `GET /broadcasts/{id}/recipients` | `List<BroadcastRecipient>` |
+| `list_broadcast_recipients(id, recipient_type, &ListBroadcastRecipientsParams)` | `GET /broadcasts/{id}/recipients` | `List<BroadcastRecipient>` |
 | `list_broadcast_clicked_links(id, &ListParams)` | `GET /broadcasts/{id}/clicked-links` | `List<ClickedLink>` |
 
-A new broadcast is always a draft. Check the audience, then send with the count you approved; `scheduled_at` takes an RFC 3339 time or `in <n> <unit>`. `ListBroadcastRecipientsParams::recipient_type` (`sent`, `delivered`, `opened`, `clicked`, `bounced`, …) is required.
+A new broadcast is always a draft. Check the audience, then send with the count you approved; `scheduled_at` takes an RFC 3339 time or `in <n> <unit>`. `list_broadcast_recipients` takes the required recipient `type` (`sent`, `delivered`, `opened`, `clicked`, `bounced`, …) as its own argument; an empty string is rejected with `PauboxError::Validation`. Optional filters (`email`, `bounce_type`, `url`) and paging go in `ListBroadcastRecipientsParams`.
 
 ```rust
 let draft = client.create_broadcast(&CreateBroadcast {
@@ -721,9 +721,8 @@ client.remove_suppressions(&RemoveSuppressions::Emails(vec!["a@example.com".into
 
 | Variant | Description |
 |---------|-------------|
-| `Api { status: u16, name: String, message: String }` | Non-2xx response carrying the API's `{"statusCode", "name", "message"}` error body (Email API marketing resources). Switch on `name`. |
-| `Http { status: u16, body: String }` | Non-2xx HTTP response |
-| `Auth(String)` | HTTP 401 — invalid or missing credentials |
+| `Http { status: u16, body: String }` | Non-2xx HTTP response. For marketing resources `body` is `"name: message"` from the API's error body. |
+| `Auth(String)` | HTTP 401 — invalid or missing credentials. For marketing resources the string is `"name: message"` or `"title: details"`. |
 | `Request(reqwest::Error)` | Network or TLS failure |
 | `Deserialize(serde_json::Error)` | Response body could not be parsed |
 | `Url(url::ParseError)` | URL construction failed |
@@ -739,9 +738,6 @@ match client.send_message(&msg).await {
     Ok(resp) => println!("Sent: {}", resp.source_tracking_id),
     Err(PauboxError::Auth(detail)) => {
         eprintln!("Authentication failed: {detail}");
-    }
-    Err(PauboxError::Api { status, name, message }) => {
-        eprintln!("API error {status} {name}: {message}");
     }
     Err(PauboxError::Http { status, body }) => {
         eprintln!("API error {status}: {body}");

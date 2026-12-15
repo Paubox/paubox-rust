@@ -229,8 +229,6 @@ pub struct BroadcastStatusResult {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ListBroadcastRecipientsParams {
-    #[serde(rename = "type")]
-    pub recipient_type: String,
     pub email: Option<String>,
     pub bounce_type: Option<String>,
     pub url: Option<String>,
@@ -361,9 +359,14 @@ impl PauboxClient {
     pub async fn list_broadcast_recipients(
         &self,
         id: &str,
+        recipient_type: &str,
         params: &ListBroadcastRecipientsParams,
     ) -> Result<List<BroadcastRecipient>, PauboxError> {
-        let url = url_with_query(self, &["broadcasts", id, "recipients"], params)?;
+        if recipient_type.is_empty() {
+            return Err(PauboxError::Validation("recipient type is required".into()));
+        }
+        let mut url = url_with_query(self, &["broadcasts", id, "recipients"], params)?;
+        url.query_pairs_mut().append_pair("type", recipient_type);
         send(self, self.http.get(url)).await
     }
 

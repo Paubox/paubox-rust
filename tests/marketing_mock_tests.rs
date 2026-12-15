@@ -1095,8 +1095,8 @@ async fn broadcasts_lifecycle() {
     let recipients = client
         .list_broadcast_recipients(
             BROADCAST_ID,
+            "clicked",
             &ListBroadcastRecipientsParams {
-                recipient_type: "clicked".into(),
                 limit: Some(50),
                 ..Default::default()
             },
@@ -1725,7 +1725,7 @@ async fn suppressions_single_and_batch() {
 }
 
 #[tokio::test]
-async fn error_envelope_maps_to_api_error_with_name() {
+async fn error_envelope_maps_onto_http_with_name_and_message() {
     let server = MockServer::start().await;
 
     Mock::given(method("POST"))
@@ -1753,16 +1753,15 @@ async fn error_envelope_maps_to_api_error_with_name() {
         .await
         .unwrap_err();
     match err {
-        PauboxError::Api {
-            status,
-            name,
-            message,
-        } => {
+        PauboxError::Http { status, body } => {
             assert_eq!(status, 409);
-            assert_eq!(name, "conflict");
-            assert_eq!(message, "a contact with this email exists");
+            assert_eq!(body, "conflict: a contact with this email exists");
+            assert_eq!(
+                body.split_once(": "),
+                Some(("conflict", "a contact with this email exists"))
+            );
         }
-        other => panic!("expected Api error, got {other:?}"),
+        other => panic!("expected Http error, got {other:?}"),
     }
 
     let err = client
@@ -1771,12 +1770,59 @@ async fn error_envelope_maps_to_api_error_with_name() {
         .unwrap_err();
     assert!(matches!(
         err,
-        PauboxError::Api { status: 403, ref name, .. } if name == "invalid_api_key"
+        PauboxError::Http { status: 403, ref body } if body == "invalid_api_key: API key is invalid"
     ));
     assert_eq!(
         err.to_string(),
-        "invalid_api_key (HTTP 403): API key is invalid"
+        "HTTP 403: invalid_api_key: API key is invalid"
     );
+}
+
+#[tokio::test]
+async fn templates_auth_error_format_falls_back_to_title_and_details() {
+    let server = MockServer::start().await;
+
+    let body = json!({"errors": [{
+        "code": 401,
+        "details": "Access token is missing or does not match endpoint username",
+        "title": "Invalid Access Token"
+    }]});
+    for route in [
+        "/v1/email/templates",
+        "/v1/email/template-folders",
+        "/v1/email/suppressions",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(401).set_body_json(body.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let client = make_client(&server).await;
+    let expected =
+        "Invalid Access Token: Access token is missing or does not match endpoint username";
+
+    let errors = [
+        client
+            .list_templates(&ListTemplatesParams::default())
+            .await
+            .unwrap_err(),
+        client
+            .list_template_folders(&ListParams::default())
+            .await
+            .unwrap_err(),
+        client
+            .list_suppressions(&ListSuppressionsParams::default())
+            .await
+            .unwrap_err(),
+    ];
+    for err in errors {
+        match err {
+            PauboxError::Auth(message) => assert_eq!(message, expected),
+            other => panic!("expected Auth error, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -1811,13 +1857,13 @@ async fn validation_and_not_found_envelopes_keep_their_name() {
         .unwrap_err();
     assert!(matches!(
         err,
-        PauboxError::Api { status: 422, ref name, .. } if name == "validation_error"
+        PauboxError::Http { status: 422, ref body } if body.starts_with("validation_error: ")
     ));
 
     let err = client.get_segment(SEGMENT_ID).await.unwrap_err();
     assert!(matches!(
         err,
-        PauboxError::Api { status: 404, ref name, .. } if name == "not_found"
+        PauboxError::Http { status: 404, ref body } if body == "not_found: segment not found"
     ));
 }
 
@@ -1901,4 +1947,63 @@ async fn path_ids_are_validated_and_encoded() {
 
     let contact = client.get_contact("a/b@example.com").await.unwrap();
     assert_eq!(contact.email, "a/b@example.com");
+}
+
+#[tokio::test]
+async fn path_segments_encode_spaces_as_percent_20() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/email/templates/welcome%20email"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "statusCode": 404, "name": "not_found", "message": "template not found"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server).await;
+    let err = client.get_template("welcome email").await.unwrap_err();
+    assert!(matches!(err, PauboxError::Http { status: 404, .. }));
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url.path(),
+        "/v1/email/templates/welcome%20email"
+    );
+}
+
+#[tokio::test]
+async fn dot_segments_are_refused_for_nested_paths() {
+    let server = MockServer::start().await;
+    let client = make_client(&server).await;
+
+    for bad in [".", ".."] {
+        assert!(matches!(
+            client.remove_contact_from_segment(CONTACT_ID, bad).await,
+            Err(PauboxError::Validation(_))
+        ));
+        assert!(matches!(
+            client.unlink_segment_form(SEGMENT_ID, bad).await,
+            Err(PauboxError::Validation(_))
+        ));
+        assert!(matches!(
+            client.get_template_version(TEMPLATE_ID, bad).await,
+            Err(PauboxError::Validation(_))
+        ));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn broadcast_recipients_require_a_type() {
+    let server = MockServer::start().await;
+    let client = make_client(&server).await;
+
+    let err = client
+        .list_broadcast_recipients(BROADCAST_ID, "", &ListBroadcastRecipientsParams::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PauboxError::Validation(_)));
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

@@ -148,8 +148,22 @@ use paubox::PauboxError;
 match client.send_message(&msg).await {
     Ok(resp) => println!("Sent: {}", resp.source_tracking_id),
     Err(PauboxError::Auth(msg)) => eprintln!("Auth failed: {msg}"),
-    Err(PauboxError::Api { status, name, message }) => eprintln!("HTTP {status} {name}: {message}"),
     Err(PauboxError::Http { status, body }) => eprintln!("HTTP {status}: {body}"),
+    Err(e) => eprintln!("Error: {e}"),
+}
+```
+
+Marketing resources (contacts, segments, broadcasts, templates and the rest) return the same variants, with the API's error `name` and `message` joined as `"name: message"` in the string:
+
+```rust
+match client.get_segment("segment-id").await {
+    Ok(segment) => println!("{}", segment.name),
+    Err(PauboxError::Http { status, body }) => match body.split_once(": ") {
+        Some(("not_found", _)) => eprintln!("no such segment"),
+        Some((name, message)) => eprintln!("HTTP {status} {name}: {message}"),
+        None => eprintln!("HTTP {status}: {body}"),
+    },
+    Err(PauboxError::Auth(msg)) => eprintln!("Auth failed: {msg}"),
     Err(e) => eprintln!("Error: {e}"),
 }
 ```
@@ -288,7 +302,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Lists return `List<T>` with `has_more` and `data`; page with `limit`, `after` and `before`. Errors from these resources carry the API's error `name` as `PauboxError::Api { status, name, message }`. See [`api.md`](api.md#email-api-marketing-resources--pauboxclient-methods) for every method.
+Lists return `List<T>` with `has_more` and `data`; page with `limit`, `after` and `before`. Errors map onto `PauboxError::Http` (and `PauboxError::Auth` for 401) with the API's `name` and `message` carried as `"name: message"` — see [Error handling](#error-handling). See [`api.md`](api.md#email-api-marketing-resources--pauboxclient-methods) for every method.
 
 ## API reference
 

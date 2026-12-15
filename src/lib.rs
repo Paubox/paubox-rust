@@ -87,6 +87,9 @@ pub mod forms;
 #[cfg(feature = "email")]
 pub mod receiving;
 
+#[cfg(feature = "email")]
+pub mod marketing;
+
 // Was gated on `email`, when these methods hung off PauboxClient and targeted
 // the Email API. The service they now talk to is product-neutral — it carries
 // Forms events as well — so it gets its own feature rather than riding on one

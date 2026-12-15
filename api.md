@@ -328,10 +328,400 @@ Content-Type: application/json
 
 ---
 
+## Email API marketing resources — `PauboxClient` methods
+
+Contacts, segments, topics, events, broadcasts, automations, templates, suppressions and the rest of the Paubox Email API's marketing resources are methods on the same `PauboxClient`. They use the same base URL (`https://api.paubox.com/v1/email/`, or whatever you pass to `.base_url()`), the same API key and the same `Authorization: Token token={api_key}` header as `send_message`. A key with either the `email_api` or the `marketing` scope works; there is no separate key.
+
+Every type below lives in `paubox::marketing`:
+
+```rust
+use paubox::marketing::*;
+use paubox::PauboxClient;
+```
+
+### Conventions
+
+| | |
+|---|---|
+| Creates and updates | Return `ObjectRef { object, id }`, except where noted (templates, suppressions, imports and exports return the whole resource). |
+| Deletes | Return `Deleted { object, id, deleted: true }`. Contacts return `DeletedContact`, which adds `restorable_until`. |
+| Lists | Return `List<T> { object: "list", has_more, data: Vec<T> }`, newest first. |
+| Paging | `ListParams { limit, after, before }` — `limit` is 1–100 (default 20); `after` is the last `id` you have (next, older page), `before` the first (previous, newer page). Setting both is a 422. List methods with filters take their own `List…Params` struct, which carries the same three fields. |
+| Filters with several values | `Vec<String>` fields (`status`, `metrics`, `dimensions`, `segment_id`, …) are sent comma-separated. Empty vectors and `None` fields are left out of the query. |
+| Clearing a field | In `Update…` structs, nullable fields are `Option<Option<T>>`: `None` leaves the field alone, `Some(None)` sends `null` to clear it, `Some(Some(v))` sets it. For `serde_json::Value` fields, `Some(Value::Null)` clears. |
+| Free-form shapes | Segment filters, automation `steps`/`connections`, event schemas and payloads, contact property values and template `editor_json` are `serde_json::Value`, matching the JSON in the API reference. |
+| Ids in paths | Contacts take an id or an email address; events an id or a name; templates an id or an alias; suppressions an id or an email address. Ids are percent-encoded into the path; an empty id, `.` or `..` is rejected with `PauboxError::Validation` before any request. |
+| Timestamps | RFC 3339 strings. |
+| Errors | The API's `{"statusCode", "name", "message"}` body becomes `PauboxError::Api { status, name, message }`. Switch on `name` (`not_found`, `conflict`, `validation_error`, `invalid_api_key`, …). See [`PauboxError`](#pauboxerror). |
+
+```rust
+let mut params = ListContactsParams { limit: Some(100), ..Default::default() };
+loop {
+    let page = client.list_contacts(&params).await?;
+    for contact in &page.data {
+        println!("{}", contact.email);
+    }
+    if !page.has_more {
+        break;
+    }
+    params.after = page.data.last().map(|c| c.id.clone());
+}
+```
+
+### Contacts
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_contacts(&ListContactsParams)` | `GET /contacts` | `List<ContactSummary>` |
+| `create_contact(&CreateContact)` | `POST /contacts` | `CreatedContact` (`object`, `id`, `restored`) |
+| `get_contact(contact: &str)` | `GET /contacts/{contact}` | `Contact` |
+| `update_contact(contact, &UpdateContact)` | `PATCH /contacts/{contact}` | `ObjectRef` |
+| `delete_contact(contact)` | `DELETE /contacts/{contact}` | `DeletedContact` |
+| `restore_contact(contact)` | `POST /contacts/{contact}/restore` | `ObjectRef` |
+| `list_contact_segments(contact, &ListParams)` | `GET /contacts/{contact}/segments` | `List<ContactSegment>` |
+| `add_contact_to_segment(contact, segment_id)` | `POST /contacts/{contact}/segments/{segment_id}` | `ObjectRef` |
+| `remove_contact_from_segment(contact, segment_id)` | `DELETE /contacts/{contact}/segments/{segment_id}` | `Deleted` |
+| `list_contact_topics(contact, &ListParams)` | `GET /contacts/{contact}/topics` | `List<ContactTopic>` |
+| `update_contact_topics(contact, &UpdateContactTopics)` | `PATCH /contacts/{contact}/topics` | `ObjectRef` |
+| `list_contact_activity(contact, &ListContactActivityParams)` | `GET /contacts/{contact}/activity` | `List<ActivityItem>` |
+| `get_contact_engagement(contact)` | `GET /contacts/{contact}/engagement` | `ContactEngagement` |
+| `list_contact_consent_history(contact, &ListParams)` | `GET /contacts/{contact}/consent-history` | `List<ConsentRecord>` |
+
+`ListContactsParams`: `segment_id`, `search`, `deleted`, `status` (`Vec<String>` of `subscribed`/`unsubscribed`/`deleted`), plus paging. `DELETE` is a soft delete; the contact can be restored for 30 days.
+
+```rust
+use serde_json::json;
+
+let created = client.create_contact(&CreateContact {
+    email: "jane@example.com".into(),
+    first_name: Some("Jane".into()),
+    properties: Some([("plan".to_string(), json!("pro"))].into()),
+    ..Default::default()
+}).await?;
+
+let contact = client.get_contact("jane@example.com").await?;
+
+client.update_contact(&created.id, &UpdateContact {
+    last_name: Some(None),
+    ..Default::default()
+}).await?;
+
+client.update_contact_topics("jane@example.com", &UpdateContactTopics {
+    topics: vec![TopicSubscriptionInput { id: topic_id.into(), subscription: "opt_out".into() }],
+}).await?;
+```
+
+### Contact properties
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_contact_properties(&ListParams)` | `GET /contact-properties` | `List<ContactProperty>` |
+| `create_contact_property(&CreateContactProperty)` | `POST /contact-properties` | `ObjectRef` |
+| `get_contact_property(id)` | `GET /contact-properties/{id}` | `ContactProperty` |
+| `update_contact_property(id, &UpdateContactProperty)` | `PATCH /contact-properties/{id}` | `ObjectRef` |
+| `delete_contact_property(id)` | `DELETE /contact-properties/{id}` | `Deleted` |
+
+```rust
+client.create_contact_property(&CreateContactProperty {
+    key: "plan".into(),
+    property_type: "string".into(),
+    label: Some("Plan".into()),
+    fallback_value: Some(json!("free")),
+}).await?;
+```
+
+### Contact imports
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_contact_imports(&ListContactImportsParams)` | `GET /contacts/imports` | `List<ContactImport>` |
+| `create_contact_import(&CreateContactImport)` | `POST /contacts/imports` | `ContactImport` |
+| `get_contact_import(id)` | `GET /contacts/imports/{id}` | `ContactImport` |
+| `preview_contact_import(id)` | `GET /contacts/imports/{id}/preview` | `ContactImportPreview` |
+| `start_contact_import(id, &StartContactImport)` | `POST /contacts/imports/{id}/start` | `ContactImport` |
+
+`create_contact_import` uses the presigned-upload flow: the returned import's `upload` has the `url`, `method` (`PUT`) and `headers` to upload the file with, using any HTTP client. Then preview, start with a `ColumnMap`, and poll `get_contact_import` until `status` is `completed`, `failed` or `stopped`.
+
+```rust
+let import = client.create_contact_import(&CreateContactImport {
+    file_name: "contacts.csv".into(),
+    content_type: "text/csv".into(),
+    size_bytes: 48213,
+}).await?;
+// PUT the file to import.upload.unwrap().url ...
+let preview = client.preview_contact_import(&import.id).await?;
+client.start_contact_import(&import.id, &StartContactImport {
+    column_map: preview.suggested_column_map,
+    on_conflict: Some("upsert".into()),
+    ..Default::default()
+}).await?;
+```
+
+### Segments
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_segments(&ListSegmentsParams)` | `GET /segments` | `List<Segment>` |
+| `create_segment(&CreateSegment)` | `POST /segments` | `ObjectRef` |
+| `preview_segment(filter: &Value)` | `POST /segments/preview` | `SegmentPreview` |
+| `get_segment_metrics(&SegmentMetricsParams)` | `GET /segments/metrics` | `Metrics` |
+| `get_segment(id)` | `GET /segments/{id}` | `Segment` |
+| `update_segment(id, &UpdateSegment)` | `PATCH /segments/{id}` | `ObjectRef` |
+| `delete_segment(id)` | `DELETE /segments/{id}` | `Deleted` |
+| `list_segment_contacts(id, &ListParams)` | `GET /segments/{id}/contacts` | `List<ContactSummary>` |
+| `link_segment_form(id, form_id)` | `POST /segments/{id}/forms` | `ObjectRef` |
+| `unlink_segment_form(id, form_id)` | `DELETE /segments/{id}/forms/{form_id}` | `ObjectRef` |
+
+Omit `filter` for a static segment. `link_segment_form` adds everyone who submits that Paubox Forms form to the segment.
+
+```rust
+let filter = json!({"type": "rule", "field": "contact.properties.plan", "operator": "eq", "value": "pro"});
+let preview = client.preview_segment(&filter).await?;
+println!("{} contacts match", preview.contacts_count);
+let segment = client.create_segment(&CreateSegment { name: "Pro plan".into(), filter: Some(filter) }).await?;
+client.link_segment_form(&segment.id, "your-form-id").await?;
+```
+
+### Topics
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_topics(&ListParams)` | `GET /topics` | `List<Topic>` |
+| `create_topic(&CreateTopic)` | `POST /topics` | `ObjectRef` |
+| `get_topic(id)` | `GET /topics/{id}` | `Topic` |
+| `update_topic(id, &UpdateTopic)` | `PATCH /topics/{id}` | `ObjectRef` |
+| `delete_topic(id)` | `DELETE /topics/{id}` | `Deleted` |
+
+```rust
+client.create_topic(&CreateTopic {
+    name: "Product news".into(),
+    default_subscription: "opt_in".into(),
+    visibility: Some("public".into()),
+    ..Default::default()
+}).await?;
+```
+
+### Events
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_events(&ListEventsParams)` | `GET /events` | `List<EventDefinition>` |
+| `create_event(&CreateEvent)` | `POST /events` | `ObjectRef` |
+| `send_event(&SendEvent)` | `POST /events/send` | `SendEventResult` |
+| `get_event(id_or_name)` | `GET /events/{id}` | `EventDefinition` |
+| `update_event(id_or_name, &UpdateEvent)` | `PATCH /events/{id}` | `ObjectRef` |
+| `delete_event(id_or_name)` | `DELETE /events/{id}` | `Deleted` |
+
+`send_event` takes exactly one of `contact_id`, `email` or `segment_id`; set `create_contact: Some(true)` with `email` to create an unknown contact.
+
+```rust
+client.create_event(&CreateEvent {
+    name: "plan_upgraded".into(),
+    schema: Some(json!({"plan": "string", "seats": "number"})),
+}).await?;
+
+client.send_event(&SendEvent {
+    event: "plan_upgraded".into(),
+    email: Some("jane@example.com".into()),
+    payload: Some(json!({"plan": "pro", "seats": 5})),
+    ..Default::default()
+}).await?;
+```
+
+### Broadcasts
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_broadcasts(&ListBroadcastsParams)` | `GET /broadcasts` | `List<BroadcastSummary>` |
+| `create_broadcast(&CreateBroadcast)` | `POST /broadcasts` | `ObjectRef` |
+| `get_broadcast_metrics(&BroadcastMetricsParams)` | `GET /broadcasts/metrics` | `Metrics` |
+| `get_broadcast(id)` | `GET /broadcasts/{id}` | `Broadcast` |
+| `update_broadcast(id, &UpdateBroadcast)` | `PATCH /broadcasts/{id}` | `ObjectRef` |
+| `delete_broadcast(id)` | `DELETE /broadcasts/{id}` | `Deleted` |
+| `duplicate_broadcast(id)` | `POST /broadcasts/{id}/duplicate` | `ObjectRef` |
+| `get_broadcast_audience(id)` | `GET /broadcasts/{id}/audience` | `BroadcastAudience` |
+| `preview_broadcast(id, &PreviewBroadcast)` | `POST /broadcasts/{id}/preview` | `RenderedEmail` |
+| `test_broadcast(id, &TestBroadcast)` | `POST /broadcasts/{id}/test` | `TestSendResult` |
+| `send_broadcast(id, &SendBroadcast)` | `POST /broadcasts/{id}/send` | `BroadcastStatusResult` |
+| `cancel_broadcast(id)` | `POST /broadcasts/{id}/cancel` | `BroadcastStatusResult` |
+| `list_broadcast_recipients(id, &ListBroadcastRecipientsParams)` | `GET /broadcasts/{id}/recipients` | `List<BroadcastRecipient>` |
+| `list_broadcast_clicked_links(id, &ListParams)` | `GET /broadcasts/{id}/clicked-links` | `List<ClickedLink>` |
+
+A new broadcast is always a draft. Check the audience, then send with the count you approved; `scheduled_at` takes an RFC 3339 time or `in <n> <unit>`. `ListBroadcastRecipientsParams::recipient_type` (`sent`, `delivered`, `opened`, `clicked`, `bounced`, …) is required.
+
+```rust
+let draft = client.create_broadcast(&CreateBroadcast {
+    segment_id: segment_id.into(),
+    topic_id: Some(topic_id.into()),
+    from: "news@example.com".into(),
+    subject: "What is new in October".into(),
+    template_id: Some("october-update".into()),
+    ..Default::default()
+}).await?;
+
+let audience = client.get_broadcast_audience(&draft.id).await?;
+client.send_broadcast(&draft.id, &SendBroadcast {
+    scheduled_at: Some("in 2 hours".into()),
+    expected_recipients_count: Some(audience.recipients_count),
+}).await?;
+
+let metrics = client.get_broadcast_metrics(&BroadcastMetricsParams {
+    broadcast_id: vec![draft.id.clone()],
+    metrics: vec!["delivered".into(), "opened".into()],
+    ..Default::default()
+}).await?;
+```
+
+### Automations
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_automations(&ListAutomationsParams)` | `GET /automations` | `List<AutomationSummary>` |
+| `create_automation(&CreateAutomation)` | `POST /automations` | `ObjectRef` |
+| `get_automation_metrics(&AutomationMetricsParams)` | `GET /automations/metrics` | `Metrics` |
+| `get_automation(id)` | `GET /automations/{id}` | `Automation` |
+| `update_automation(id, &UpdateAutomation)` | `PATCH /automations/{id}` | `ObjectRef` |
+| `delete_automation(id)` | `DELETE /automations/{id}` | `Deleted` |
+| `duplicate_automation(id)` | `POST /automations/{id}/duplicate` | `ObjectRef` |
+| `stop_automation(id, &StopAutomation)` | `POST /automations/{id}/stop` | `AutomationStatusResult` |
+| `list_automation_runs(id, &ListAutomationRunsParams)` | `GET /automations/{id}/runs` | `List<AutomationRunSummary>` |
+| `get_automation_run(id, run_id)` | `GET /automations/{id}/runs/{run_id}` | `AutomationRun` |
+
+Automations are created `disabled`; enable one with `update_automation(id, &UpdateAutomation { status: Some("enabled".into()), ..Default::default() })`.
+
+```rust
+let automation = client.create_automation(&CreateAutomation {
+    name: "Upgrade follow-up".into(),
+    steps: Some(vec![
+        json!({"key": "start", "type": "trigger", "config": {"event_name": "plan_upgraded"}}),
+        json!({"key": "wait", "type": "delay", "config": {"duration": "1 day"}}),
+    ]),
+    connections: Some(vec![json!({"from": "start", "to": "wait", "type": "default"})]),
+    ..Default::default()
+}).await?;
+```
+
+### Exports
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_exports(&ListParams)` | `GET /exports` | `List<Export>` |
+| `create_export(&CreateExport)` | `POST /exports` | `Export` |
+| `get_export(id)` | `GET /exports/{id}` | `Export` |
+
+Poll `get_export` until `status` is `completed`, then download `download_url` (valid 15 minutes; each read issues a new link).
+
+```rust
+let export = client.create_export(&CreateExport {
+    export_type: "contacts".into(),
+    segment_id: Some(segment_id.into()),
+    ..Default::default()
+}).await?;
+```
+
+### Audit log
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_audit_log(&ListAuditLogParams)` | `GET /audit-log` | `List<AuditEntry>` |
+
+Filters: `actor_type`, `actor_id`, `action`, `resource_type`, `resource_id`, `resource_name`, `start_date`, `end_date`, plus paging.
+
+```rust
+let entries = client.list_audit_log(&ListAuditLogParams {
+    action: Some("broadcast.scheduled".into()),
+    start_date: Some("2026-10-01".into()),
+    limit: Some(50),
+    ..Default::default()
+}).await?;
+```
+
+### Settings
+
+| Method | Route | Returns |
+|---|---|---|
+| `get_settings()` | `GET /settings` | `Settings` |
+| `update_settings(&UpdateSettings)` | `PATCH /settings` | `Settings` |
+
+Sending a broadcast or enabling an automation needs `business.physical_address` set.
+
+```rust
+client.update_settings(&UpdateSettings {
+    business: Some(UpdateBusinessSettings {
+        company_name: Some(Some("Example Health".into())),
+        physical_address: Some(Some("1 Main St, San Francisco, CA 94105".into())),
+    }),
+    ..Default::default()
+}).await?;
+```
+
+### Templates and template folders
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_templates(&ListTemplatesParams)` | `GET /templates` | `List<TemplateSummary>` |
+| `create_template(&CreateTemplate)` | `POST /templates` | `Template` |
+| `get_template(id_or_alias)` | `GET /templates/{template}` | `Template` |
+| `update_template(id_or_alias, &UpdateTemplate)` | `PATCH /templates/{template}` | `Template` |
+| `delete_template(id_or_alias)` | `DELETE /templates/{template}` | `Deleted` |
+| `publish_template(id_or_alias)` | `POST /templates/{template}/publish` | `Template` |
+| `duplicate_template(id_or_alias)` | `POST /templates/{template}/duplicate` | `Template` |
+| `render_template(id_or_alias, &RenderTemplate)` | `POST /templates/{template}/render` | `RenderedTemplate` |
+| `revert_template(id_or_alias, version_id)` | `POST /templates/{template}/revert` | `Template` |
+| `list_template_versions(id_or_alias, &ListParams)` | `GET /templates/{template}/versions` | `List<TemplateVersionSummary>` |
+| `get_template_version(id_or_alias, version_id)` | `GET /templates/{template}/versions/{version_id}` | `TemplateVersion` |
+| `list_template_folders(&ListParams)` | `GET /template-folders` | `List<TemplateFolder>` |
+| `create_template_folder(name)` | `POST /template-folders` | `TemplateFolder` |
+| `get_template_folder(id)` | `GET /template-folders/{id}` | `TemplateFolder` |
+| `update_template_folder(id, name)` | `PATCH /template-folders/{id}` | `TemplateFolder` |
+| `delete_template_folder(id)` | `DELETE /template-folders/{id}` | `Deleted` |
+
+```rust
+let template = client.create_template(&CreateTemplate {
+    name: "Welcome".into(),
+    alias: Some("welcome".into()),
+    subject: Some("Welcome, {{name}}".into()),
+    html: "<p>Hi {{name}}</p>".into(),
+    ..Default::default()
+}).await?;
+client.publish_template("welcome").await?;
+let rendered = client.render_template("welcome", &RenderTemplate {
+    variables: Some(json!({"name": "Jane"})),
+    ..Default::default()
+}).await?;
+```
+
+### Suppressions
+
+| Method | Route | Returns |
+|---|---|---|
+| `list_suppressions(&ListSuppressionsParams)` | `GET /suppressions` | `List<Suppression>` |
+| `create_suppression(&CreateSuppression)` | `POST /suppressions` | `Suppression` |
+| `get_suppression(id_or_email)` | `GET /suppressions/{suppression}` | `Suppression` |
+| `delete_suppression(id_or_email)` | `DELETE /suppressions/{suppression}` | `Deleted` |
+| `add_suppressions(emails: &[&str])` | `POST /suppressions/batch/add` | `Vec<ObjectRef>` |
+| `remove_suppressions(&RemoveSuppressions)` | `POST /suppressions/batch/remove` | `Vec<Deleted>` |
+
+The batch calls take 1–100 entries. `RemoveSuppressions` is `Emails(Vec<String>)` or `Ids(Vec<String>)`.
+
+```rust
+client.add_suppressions(&["a@example.com", "b@example.com"]).await?;
+client.remove_suppressions(&RemoveSuppressions::Emails(vec!["a@example.com".into()])).await?;
+```
+
+### Not covered
+
+- Brands (`/brands`) are not published at the public base URL, so there are no brand methods and no `brand_id` fields.
+- The unsubscribe-page logo upload (`PUT`/`DELETE /settings/unsubscribe_page/logo`) is not available yet.
+- The single-call `multipart/form-data` variant of `POST /contacts/imports` is not wrapped; use the presigned-upload flow above.
+
+---
+
 ## `PauboxError`
 
 | Variant | Description |
 |---------|-------------|
+| `Api { status: u16, name: String, message: String }` | Non-2xx response carrying the API's `{"statusCode", "name", "message"}` error body (Email API marketing resources). Switch on `name`. |
 | `Http { status: u16, body: String }` | Non-2xx HTTP response |
 | `Auth(String)` | HTTP 401 — invalid or missing credentials |
 | `Request(reqwest::Error)` | Network or TLS failure |
@@ -349,6 +739,9 @@ match client.send_message(&msg).await {
     Ok(resp) => println!("Sent: {}", resp.source_tracking_id),
     Err(PauboxError::Auth(detail)) => {
         eprintln!("Authentication failed: {detail}");
+    }
+    Err(PauboxError::Api { status, name, message }) => {
+        eprintln!("API error {status} {name}: {message}");
     }
     Err(PauboxError::Http { status, body }) => {
         eprintln!("API error {status}: {body}");

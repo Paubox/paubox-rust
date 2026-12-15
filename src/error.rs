@@ -17,6 +17,13 @@ pub enum PauboxError {
         body: String,
     },
 
+    #[error("{name} (HTTP {status}): {message}")]
+    Api {
+        status: u16,
+        name: String,
+        message: String,
+    },
+
     /// The request was rejected due to invalid or missing credentials (HTTP 401).
     #[error("authentication error: {0}")]
     Auth(String),

@@ -117,3 +117,29 @@ jobs:
             grep -hoE 'https://api\.paubox\.com/v1/webhooks[a-zA-Z0-9/_.-]*' src/client.rs \
               | sed 's#$#/endpoints#'
           } | .github/scripts/route-check.sh
+
+      - name: Probe every Email API resource path the client builds
+        run: |
+          segments=$(
+            {
+              grep -rhoE '&\["[a-z][a-z-]*"' src/marketing | sed -E 's/.*"([a-z-]+)"/\1/'
+              grep -rhoE '&\["[a-z][a-z-]*", "imports"' src/marketing | sed -E 's/&\["([a-z-]+)", "([a-z-]+)"/\1\/\2/'
+            } | sort -u
+          )
+          [ -n "$segments" ] || { echo "no resource paths found" >&2; exit 1; }
+          fail=0
+          for seg in $segments; do
+            url="https://api.paubox.com/v1/email/$seg"
+            body=$(mktemp)
+            code=$(curl -sS -m 20 -o "$body" -w '%{http_code}' \
+              -H 'Authorization: Token token=route-check-not-a-real-key' \
+              -H 'Accept: application/json' "$url" || echo 000)
+            if { [ "$code" = 401 ] || [ "$code" = 403 ]; } && jq -e 'type == "object"' "$body" >/dev/null 2>&1; then
+              echo "ok   $code $url"
+            else
+              echo "FAIL $code $url  <- expected a JSON 401/403 for a bogus key: $(head -c 200 "$body")"
+              fail=1
+            fi
+            rm -f "$body"
+          done
+          exit $fail

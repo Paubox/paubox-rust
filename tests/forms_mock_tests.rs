@@ -236,7 +236,7 @@ async fn submit_form_does_not_send_the_key_otherwise() {
     ] {
         let (result, keys) = submit_with_key(api_key, status, body).await;
         assert!(result.is_err());
-        assert_eq!(keys, [None], "{api_key:?} {status} {body}");
+        assert_eq!(keys, [None], "{status} {body}");
     }
 }
 

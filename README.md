@@ -108,6 +108,9 @@ let submission = FormSubmission::builder()
 client.submit_form("YOUR-FORM-UUID", &submission).await?;
 ```
 
+A form that requires hCaptcha takes a submission from code only with an API key:
+`FormsClient::new().with_api_key("YOUR_API_KEY")`. See [api.md](api.md#formsclient).
+
 ## Credentials
 
 ### Constructor

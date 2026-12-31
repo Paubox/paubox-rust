@@ -5,7 +5,7 @@ use paubox::{
     PauboxError,
 };
 use serde_json::json;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ---------------------------------------------------------------------------
@@ -153,6 +153,97 @@ async fn submit_form_400_returns_http_error() {
         PauboxError::Http { status, .. } => assert_eq!(status, 400),
         other => panic!("unexpected: {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// submit_form — forms that require hCaptcha
+// ---------------------------------------------------------------------------
+
+const CAPTCHA_REQUIRED: &str =
+    r#"{"message":"This form needs an hCaptcha check.","code":"captcha_required"}"#;
+
+/// Submits to a form that answers a request without a key with `status` and
+/// `body`, and takes only the key "owner". Returns the result and the
+/// Authorization header of each request.
+async fn submit_with_key(
+    api_key: &str,
+    status: u16,
+    body: &str,
+) -> (Result<(), PauboxError>, Vec<Option<String>>) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("Authorization", "Bearer owner"))
+        .respond_with(ResponseTemplate::new(201))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let submission = FormSubmission::builder()
+        .form_data(json!({"first_name": "Jane"}))
+        .build()
+        .unwrap();
+    let client = make_client(&server).await.with_api_key(api_key);
+    let result = client.submit_form("test-uuid", &submission).await;
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|r| r.body == requests[0].body));
+    let keys = requests
+        .iter()
+        .map(|r| {
+            r.headers
+                .get("Authorization")
+                .map(|v| v.to_str().unwrap().to_owned())
+        })
+        .collect();
+    (result, keys)
+}
+
+#[tokio::test]
+async fn submit_form_keeps_the_key_back_from_an_ordinary_form() {
+    let (result, keys) = submit_with_key("owner", 201, "").await;
+    result.unwrap();
+    assert_eq!(keys, [None]);
+}
+
+#[tokio::test]
+async fn submit_form_sends_the_key_once_the_form_requires_captcha() {
+    let (result, keys) = submit_with_key("owner", 422, CAPTCHA_REQUIRED).await;
+    result.unwrap();
+    assert_eq!(keys, [None, Some("Bearer owner".to_owned())]);
+}
+
+#[tokio::test]
+async fn submit_form_fails_when_the_key_cannot_access_the_form() {
+    let (result, keys) = submit_with_key("other", 422, CAPTCHA_REQUIRED).await;
+    assert!(
+        matches!(result, Err(PauboxError::Http { status: 422, body }) if body == CAPTCHA_REQUIRED)
+    );
+    assert_eq!(keys.len(), 2);
+}
+
+#[tokio::test]
+async fn submit_form_does_not_send_the_key_otherwise() {
+    for (api_key, status, body) in [
+        ("", 422, CAPTCHA_REQUIRED),
+        (" ", 422, CAPTCHA_REQUIRED),
+        ("owner", 422, r#"{"message":"x","code":"captcha_failed"}"#),
+        ("owner", 422, "plain text"),
+        ("owner", 404, CAPTCHA_REQUIRED),
+    ] {
+        let (result, keys) = submit_with_key(api_key, status, body).await;
+        assert!(result.is_err());
+        assert_eq!(keys, [None], "{api_key:?} {status} {body}");
+    }
+}
+
+#[test]
+fn debug_output_leaves_the_key_out() {
+    let client = FormsClient::new().with_api_key("secret-key");
+    assert!(!format!("{client:?}").contains("secret-key"));
 }
 
 // ---------------------------------------------------------------------------

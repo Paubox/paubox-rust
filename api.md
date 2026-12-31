@@ -236,7 +236,8 @@ Accepts an already-encoded string.
 
 ## `FormsClient`
 
-Client for the Paubox Forms API.  No authentication required.
+Client for the Paubox Forms API.  No authentication required, except to submit to a form that
+requires hCaptcha.
 
 ### Constructors
 
@@ -247,6 +248,11 @@ Uses the default Forms API base URL (`https://api.paubox.com/v1/forms`).
 #### `FormsClient::with_base_url(url: Url) -> FormsClient`
 
 Override the base URL (useful for testing with a mock server).
+
+#### `with_api_key(self, api_key: impl Into<String>) -> FormsClient`
+
+Set an API key with the `forms` scope, for submitting to forms that require hCaptcha. A key set on
+`PauboxClient` is not passed on by `PauboxClient::forms()`.
 
 ### `get_form(form_id: &str) -> Result<Form, PauboxError>`
 
@@ -273,6 +279,8 @@ Content-Type: application/json
 **Returns** `Ok(())` on success (HTTP 201).  
 **Errors** `PauboxError::Http { status: 400, .. }` for missing/invalid `form_data`,
 `PauboxError::Http { status: 404, .. }` if the form is not found.
+
+**Forms that require hCaptcha:** only a person on the form page can pass that check. For such a form, `submit_form` sends the response with the client's API key instead (`with_api_key`). The key needs the `forms` scope and access to the form, and is sent only when the form asks for it. Without such a key nothing is submitted, and the method returns `PauboxError::Http { status: 422, .. }`.
 
 ---
 

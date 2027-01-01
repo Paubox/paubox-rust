@@ -1,7 +1,8 @@
 //! Paubox Forms API — retrieve form definitions and submit responses.
 //!
-//! The Forms API endpoints are **public** (no API key required) and are
-//! intended to be called on behalf of form respondents.
+//! The Forms API endpoints are **public** and are intended to be called on
+//! behalf of form respondents. The one exception is submitting to a form that
+//! requires hCaptcha, which needs [`FormsClient::with_api_key`].
 //!
 //! # Example
 //! ```no_run
@@ -38,14 +39,26 @@ use crate::error::PauboxError;
 
 /// Client for the Paubox Forms API.
 ///
-/// The Forms API does not require authentication.  Create a standalone
+/// The Forms API does not require authentication, except to submit to a form
+/// that requires hCaptcha (see [`FormsClient::with_api_key`]).  Create a standalone
 /// instance with [`FormsClient::new`], or obtain one from an existing
 /// [`crate::PauboxClient`] via [`crate::PauboxClient::forms`] (which reuses
 /// the underlying connection pool).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FormsClient {
     http: reqwest::Client,
     base_url: Url,
+    api_key: Option<String>,
+}
+
+/// Leaves the API key out.
+impl std::fmt::Debug for FormsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FormsClient")
+            .field("base_url", &self.base_url)
+            .field("has_api_key", &self.api_key.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FormsClient {
@@ -62,7 +75,23 @@ impl FormsClient {
         Self {
             http: reqwest::Client::new(),
             base_url,
+            api_key: None,
         }
+    }
+
+    /// Set an API key with the `forms` scope, for submitting to forms that
+    /// require hCaptcha. The key has to be able to access the form, and is sent
+    /// only when the form asks for it. A blank key is ignored.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use paubox::forms::FormsClient;
+    ///
+    /// let client = FormsClient::new().with_api_key("YOUR_API_KEY");
+    /// ```
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into()).filter(|key| !key.trim().is_empty());
+        self
     }
 
     /// Create a `FormsClient` that reuses an existing `reqwest::Client`.
@@ -71,7 +100,11 @@ impl FormsClient {
     pub(crate) fn with_http(http: reqwest::Client) -> Self {
         let mut base_url = Url::parse(FORMS_BASE_URL).expect("hardcoded URL is valid");
         ensure_trailing_slash(&mut base_url);
-        Self { http, base_url }
+        Self {
+            http,
+            base_url,
+            api_key: None,
+        }
     }
 
     /// Retrieve a form definition by its UUID.
@@ -116,8 +149,9 @@ impl FormsClient {
     /// # Errors
     /// - [`PauboxError::Validation`] — `form_data` is null or empty (validated
     ///   before the network call)
-    /// - [`PauboxError::Http`] — form not found (404), bad request (400), or
-    ///   server error
+    /// - [`PauboxError::Http`] — form not found (404), bad request (400), the
+    ///   form requires hCaptcha and there is no API key that can access it (422),
+    ///   or server error
     /// - [`PauboxError::Request`] — network failure
     ///
     /// # Example
@@ -144,13 +178,36 @@ impl FormsClient {
             .base_url
             .join(&format!("api/forms/{}/submissions", form_id))?;
 
-        let resp = self
+        // Sends no key at first. A form that requires hCaptcha refuses that and takes
+        // a key that can access it instead, so the response is sent again with the key,
+        // if there is one. The refused request stored nothing, so this can't create a
+        // duplicate. A key sent up front would also let a response into an unpublished form.
+        match (
+            self.post_submission(&url, submission, None).await,
+            &self.api_key,
+        ) {
+            (Err(err), Some(api_key)) if is_captcha_required(&err) => {
+                self.post_submission(&url, submission, Some(api_key)).await
+            }
+            (result, _) => result,
+        }
+    }
+
+    async fn post_submission(
+        &self,
+        url: &Url,
+        submission: &FormSubmission,
+        api_key: Option<&str>,
+    ) -> Result<(), PauboxError> {
+        let mut request = self
             .http
-            .post(url)
+            .post(url.clone())
             .header("Content-Type", "application/json")
-            .json(submission)
-            .send()
-            .await?;
+            .json(submission);
+        if let Some(api_key) = api_key {
+            request = request.bearer_auth(api_key);
+        }
+        let resp = request.send().await?;
 
         let status = resp.status().as_u16();
         if resp.status().is_success() {
@@ -160,6 +217,14 @@ impl FormsClient {
             Err(PauboxError::Http { status, body })
         }
     }
+}
+
+fn is_captcha_required(err: &PauboxError) -> bool {
+    let PauboxError::Http { status: 422, body } = err else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|body| body["code"] == "captcha_required")
 }
 
 impl Default for FormsClient {

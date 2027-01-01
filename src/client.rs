@@ -77,7 +77,9 @@ impl PauboxClient {
 
     /// Return a [`FormsClient`] that reuses this client's HTTP connection pool.
     ///
-    /// The Forms API requires no authentication; this is a convenience accessor.
+    /// The Forms API requires no authentication, so this client's API key is not
+    /// passed on; this is a convenience accessor. To submit to forms that require
+    /// hCaptcha, add a key with [`FormsClient::with_api_key`].
     #[cfg(feature = "forms")]
     pub fn forms(&self) -> FormsClient {
         FormsClient::with_http(self.http.clone())
